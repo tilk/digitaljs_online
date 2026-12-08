@@ -1,4 +1,7 @@
-import { runYosys, Exit as YosysExit } from 'https://cdn.jsdelivr.net/npm/@yowasp/yosys/gen/bundle.js';
+// The YoWASP version is pinned, so that new releases don't break synthesis
+// unnoticed. Test before bumping: in 0.71 (both 0.71.1284 and 0.71.188-dev),
+// ABC crashes with an uncaught WebAssembly.Exception.
+import { runYosys, Exit as YosysExit } from 'https://cdn.jsdelivr.net/npm/@yowasp/yosys@0.70.1258/gen/bundle.js';
 import { loadVerilator, getWASMMemory, getVerilatorFactory, moduleInstFn } from './verilator-loader.js';
 import { yosys2digitaljs, io_ui, prepare_yosys_script, prepare_verilator_args } from 'yosys2digitaljs/core';
 
@@ -54,6 +57,28 @@ const initializationPromise = Promise.all([
     console.error('[Worker] Initialization failed', err);
 });
 
+// Last lines of a log, without terminal color codes.
+function logTail(log, lines) {
+    return log.replace(/\x1b\[[0-9;]*m/g, '').trimEnd().split('\n').slice(-lines).join('\n');
+}
+
+// A crash inside WebAssembly code (uncaught C++ exception or a trap).
+// WebAssembly.Exception is missing in older browsers.
+function isWasmCrash(err) {
+    return (typeof WebAssembly.Exception === 'function' && err instanceof WebAssembly.Exception)
+        || err instanceof WebAssembly.RuntimeError;
+}
+
+// Readable description of a thrown value; not everything thrown is an Error
+// (e.g. WebAssembly.Exception has no message).
+function describeError(err) {
+    if (isWasmCrash(err))
+        return 'Internal error (crash in WebAssembly code)';
+    if (err instanceof Error)
+        return err.message || err.name;
+    return String(err);
+}
+
 async function runYosysOnFiles(files, options) {
     const YOSYS_OUTPUT = 'output.json';
 
@@ -74,6 +99,10 @@ async function runYosysOnFiles(files, options) {
     } catch (e) {
         if (e instanceof YosysExit) {
             return [e.code, {}, stdoutCollector.toString(), stderrCollector.toString()];
+        } else if (isWasmCrash(e)) {
+            // Yosys crashed, instead of exiting with an error. Report it
+            // with the end of the log, which tells where it happened.
+            return [null, {}, stdoutCollector.toString(), stderrCollector.toString()];
         } else {
             throw e;
         }
@@ -150,6 +179,13 @@ self.onmessage = async (e) => {
             ? {
                 type: 'success',
                 result: circuit
+            } : yosysExit === null
+            ? {
+                type: 'failure',
+                message: 'Yosys crashed (internal error in the WebAssembly build of Yosys)',
+                exitCode: yosysExit,
+                stdout: ystdout,
+                stderr: logTail(ystdout + ystderr, 30)
             } : {
                 type: 'failure',
                 message: 'Yosys synthesis failed',
@@ -160,7 +196,7 @@ self.onmessage = async (e) => {
 
             self.postMessage({type: 'synthesisFinished', output: synthesisResult, lint: lint});
         } catch (err) {
-            self.postMessage({type: 'synthesisFinished', output: {type: 'error', message: err.message || String(err)} , lint: []});
+            self.postMessage({type: 'synthesisFinished', output: {type: 'error', message: describeError(err)} , lint: []});
         }
     } else {
         throw new Error(`[Worker] Unexpected message ${(e.data).type}`);
